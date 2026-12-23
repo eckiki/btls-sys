@@ -479,6 +479,9 @@ fn ensure_patches_applied(config: &Config) -> io::Result<()> {
     println!("cargo:warning=applying windows cross compile patch to boringssl");
     apply_patch(config, "boringssl-windows.patch")?;
 
+    println!("cargo:warning=applying Chrome 159 signature algorithms patch to boringssl");
+    apply_patch(config, "kite-chrome159.patch")?;
+
     if config.features.underscore_wildcards {
         println!("cargo:warning=applying underscore wildcards patch to boringssl");
         apply_patch(config, "underscore-wildcards.patch")?;

@@ -1,0 +1,116 @@
+diff --git a/include/openssl/ssl.h b/include/openssl/ssl.h
+index dd81949..27d66ea 100644
+--- a/include/openssl/ssl.h
++++ b/include/openssl/ssl.h
+@@ -1145,6 +1145,9 @@ OPENSSL_EXPORT int SSL_set_ocsp_response(SSL *ssl, const uint8_t *response,
+ #define SSL_SIGN_RSA_PSS_RSAE_SHA384 0x0805
+ #define SSL_SIGN_RSA_PSS_RSAE_SHA512 0x0806
+ #define SSL_SIGN_ED25519 0x0807
++#define SSL_SIGN_ML_DSA_44 0x0904
++#define SSL_SIGN_ML_DSA_65 0x0905
++#define SSL_SIGN_ML_DSA_87 0x0906
+ 
+ // SSL_SIGN_RSA_PKCS1_SHA256_LEGACY is a backport of RSASSA-PKCS1-v1_5 with
+ // SHA-256 to TLS 1.3. It is disabled by default and only defined for client
+diff --git a/ssl/extensions.cc b/ssl/extensions.cc
+index 1240cc6..9e871f8 100644
+--- a/ssl/extensions.cc
++++ b/ssl/extensions.cc
+@@ -994,8 +994,20 @@ static bool ext_sigalgs_add_clienthello(const SSL_HANDSHAKE *hs, CBB *out,
+   CBB contents, sigalgs_cbb;
+   if (!CBB_add_u16(out_compressible, TLSEXT_TYPE_signature_algorithms) ||
+       !CBB_add_u16_length_prefixed(out_compressible, &contents) ||
+-      !CBB_add_u16_length_prefixed(&contents, &sigalgs_cbb) ||
+-      !tls12_add_verify_sigalgs(hs, &sigalgs_cbb) ||
++      !CBB_add_u16_length_prefixed(&contents, &sigalgs_cbb)) {
++    return false;
++  }
++  // Add a fake signature algorithm. See RFC 8701. Upstream BoringSSL does this
++  // whenever GREASE is on. Here only a list that starts with ML-DSA gets one,
++  // so profiles of older browsers keep their exact ClientHello.
++  Span<const uint16_t> sigalgs = tls12_get_verify_sigalgs(hs);
++  if (hs->ssl->ctx->grease_enabled && !sigalgs.empty() &&
++      sigalgs[0] == SSL_SIGN_ML_DSA_44 &&
++      !CBB_add_u16(&sigalgs_cbb,
++                   ssl_get_grease_value(hs, ssl_grease_signature_algorithm))) {
++    return false;
++  }
++  if (!tls12_add_verify_sigalgs(hs, &sigalgs_cbb) ||
+       !CBB_flush(out_compressible)) {
+     return false;
+   }
+diff --git a/ssl/internal.h b/ssl/internal.h
+index c80e565..ac9038d 100644
+--- a/ssl/internal.h
++++ b/ssl/internal.h
+@@ -1612,7 +1612,8 @@ enum ssl_grease_index_t {
+   ssl_grease_version,
+   ssl_grease_ticket_extension,
+   ssl_grease_ech_config_id,
+-  ssl_grease_last_index = ssl_grease_ech_config_id,
++  ssl_grease_signature_algorithm,
++  ssl_grease_last_index = ssl_grease_signature_algorithm,
+ };
+ 
+ enum tls12_server_hs_state_t {
+diff --git a/ssl/ssl_privkey.cc b/ssl/ssl_privkey.cc
+index 926d2c0..a2fea62 100644
+--- a/ssl/ssl_privkey.cc
++++ b/ssl/ssl_privkey.cc
+@@ -34,7 +34,8 @@ BSSL_NAMESPACE_BEGIN
+ 
+ bool ssl_is_key_type_supported(int key_type) {
+   return key_type == EVP_PKEY_RSA || key_type == EVP_PKEY_EC ||
+-         key_type == EVP_PKEY_ED25519;
++         key_type == EVP_PKEY_ED25519 || key_type == EVP_PKEY_ML_DSA_44 ||
++         key_type == EVP_PKEY_ML_DSA_65 || key_type == EVP_PKEY_ML_DSA_87;
+ }
+ 
+ typedef struct {
+@@ -98,6 +99,16 @@ static const SSL_SIGNATURE_ALGORITHM kSignatureAlgorithms[] = {
+     {SSL_SIGN_ED25519, EVP_PKEY_ED25519, NID_undef, nullptr,
+      /*is_rsa_pss=*/false, /*tls12_ok=*/true, /*tls13_ok=*/true,
+      /*client_only=*/false},
++
++    {SSL_SIGN_ML_DSA_44, EVP_PKEY_ML_DSA_44, NID_undef, nullptr,
++     /*is_rsa_pss=*/false, /*tls12_ok=*/false, /*tls13_ok=*/true,
++     /*client_only=*/false},
++    {SSL_SIGN_ML_DSA_65, EVP_PKEY_ML_DSA_65, NID_undef, nullptr,
++     /*is_rsa_pss=*/false, /*tls12_ok=*/false, /*tls13_ok=*/true,
++     /*client_only=*/false},
++    {SSL_SIGN_ML_DSA_87, EVP_PKEY_ML_DSA_87, NID_undef, nullptr,
++     /*is_rsa_pss=*/false, /*tls12_ok=*/false, /*tls13_ok=*/true,
++     /*client_only=*/false},
+ };
+ 
+ static const SSL_SIGNATURE_ALGORITHM *get_signature_algorithm(uint16_t sigalg) {
+@@ -116,7 +127,8 @@ bssl::UniquePtr<EVP_PKEY> ssl_parse_peer_subject_public_key_info(
+   // reachable from libssl.
+   const EVP_PKEY_ALG *const algs[] = {
+       EVP_pkey_rsa(),     EVP_pkey_ec_p256(), EVP_pkey_ec_p384(),
+-      EVP_pkey_ec_p521(), EVP_pkey_ed25519(),
++      EVP_pkey_ec_p521(), EVP_pkey_ed25519(), EVP_pkey_ml_dsa_44(),
++      EVP_pkey_ml_dsa_65(), EVP_pkey_ml_dsa_87(),
+   };
+   return bssl::UniquePtr<EVP_PKEY>(EVP_PKEY_from_subject_public_key_info(
+       spki.data(), spki.size(), algs, std::size(algs)));
+@@ -480,6 +492,9 @@ static const SignatureAlgorithmName kSignatureAlgorithmNames[] = {
+     {SSL_SIGN_RSA_PSS_RSAE_SHA384, "rsa_pss_rsae_sha384"},
+     {SSL_SIGN_RSA_PSS_RSAE_SHA512, "rsa_pss_rsae_sha512"},
+     {SSL_SIGN_ED25519, "ed25519"},
++    {SSL_SIGN_ML_DSA_44, "mldsa44"},
++    {SSL_SIGN_ML_DSA_65, "mldsa65"},
++    {SSL_SIGN_ML_DSA_87, "mldsa87"},
+ };
+ 
+ const char *SSL_get_signature_algorithm_name(uint16_t sigalg,
+@@ -646,6 +661,9 @@ static constexpr struct {
+     {EVP_PKEY_EC, NID_sha384, SSL_SIGN_ECDSA_SECP384R1_SHA384},
+     {EVP_PKEY_EC, NID_sha512, SSL_SIGN_ECDSA_SECP521R1_SHA512},
+     {EVP_PKEY_ED25519, NID_undef, SSL_SIGN_ED25519},
++    {EVP_PKEY_ML_DSA_44, NID_undef, SSL_SIGN_ML_DSA_44},
++    {EVP_PKEY_ML_DSA_65, NID_undef, SSL_SIGN_ML_DSA_65},
++    {EVP_PKEY_ML_DSA_87, NID_undef, SSL_SIGN_ML_DSA_87},
+ };
+ 
+ static bool parse_sigalg_pairs(Array<uint16_t> *out, const int *values,
